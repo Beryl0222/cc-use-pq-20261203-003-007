@@ -1,6 +1,6 @@
 /** 将站点反差沿多时段输运反传，支持有限检查点。 */
 import { need, total } from '../grid/mesh.js';
-import { PHASES, Route, routing, CapacityError } from '../grid/transport.js';
+import { PHASES, phaseRouting, routing, sharedPhaseMotion, CapacityError, type TransportMap } from '../grid/transport.js';
 import { Observer, type Match } from '../sensors/footprint.js';
 import { Advance, sumInPlace, type LedgerRow } from './advance.js';
 import { fullBudget, layout, sections, type Budget } from './budget.js';
@@ -21,10 +21,13 @@ export interface Forecast {
   match:Match; gradients?:Gradients; budget:Budget; largestRoute:number; executions:number; overlaps:number[];
 }
 
-export function routeFor(task:Scenario,t:number,plan:Budget) {
+export function routeFor(task:Scenario,t:number,plan:Budget):TransportMap {
   if(plan.routeBudget<0) throw new CapacityError('工作数组和输出已超出预算');
-  return routing(task.mesh,task.mesh,task.steps[t].motion,
-    Math.max(0,Math.min(20_000_000,Math.floor(plan.routeBudget/12))));
+  const motion=task.steps[t].motion;
+  const maxEdges=Math.max(0,Math.min(20_000_000,Math.floor(plan.routeBudget/12)));
+  const shared=sharedPhaseMotion(motion);
+  if(shared) return routing(task.mesh,task.mesh,shared,maxEdges);
+  return phaseRouting(task.mesh,motion,maxEdges);
 }
 
 function planFor(task:Scenario,obs:Observer):Budget {
@@ -72,7 +75,7 @@ export function forecast(task:Scenario,seed:ObjectiveSeed={}):Forecast {
   for(let t=0;t<count;t++) {
     if(plan.strategy==='full' || plan.strategy==='checkpoint'&&t>0&&t%plan.interval===0) saved.set(t,field);
     const {parts,route}=step(field,t);
-    overlaps.push((route.bytes-(cells+1)*4-2*cells*8)/12);
+    overlaps.push('edges' in route ? (route as {edges:number}).edges : 0);
     field=parts.airborne;
     ledger.push(parts.ledger);
     sumInPlace(aggregate,parts.deposited);

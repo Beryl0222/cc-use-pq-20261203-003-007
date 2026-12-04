@@ -12,11 +12,21 @@ export class Settling {
     need(source.length===this.intensity.length&&source.length%PHASES===0,'沉积场形状错误');
     const airborne = new Float64Array(source.length);
     const deposited = new Float64Array(source.length);
-    for(let i=0;i<source.length;i++) {
-      deposited[i]=source[i]*-Math.expm1(-this.intensity[i]*this.duration);
-      airborne[i]=source[i]-deposited[i];
-    }
+    const active=Array.from({length:source.length},(_,i)=>i);
+    this.forwardActive(source,airborne,deposited,active);
     return {airborne,deposited};
+  }
+
+  /** 锥内沉积：只分离活动分量索引（分量级，非格级）。 */
+  forwardActive(source:Float64Array, airborne:Float64Array, deposited:Float64Array,
+    active:ArrayLike<number>) {
+    need(source.length===this.intensity.length&&airborne.length===source.length
+      &&deposited.length===source.length,'沉积场形状错误');
+    for(let a=0;a<active.length;a++) {
+      const j=active[a];
+      deposited[j]=source[j]*-Math.expm1(-this.intensity[j]*this.duration);
+      airborne[j]=source[j]-deposited[j];
+    }
   }
 
   backward(source:Float64Array, input:PartitionAdjoint) {
@@ -24,11 +34,20 @@ export class Settling {
     need(airborne.length===source.length&&deposited.length===source.length,'沉积伴随形状错误');
     const mass=new Float64Array(source.length);
     const intensity=new Float64Array(source.length);
-    for(let j=0;j<mass.length;j++) {
+    const active=Array.from({length:source.length},(_,i)=>i);
+    this.backwardActive(source,airborne,deposited,mass,intensity,active);
+    return {mass,intensity};
+  }
+
+  backwardActive(source:Float64Array, airborne:Float64Array, deposited:Float64Array,
+    mass:Float64Array, intensity:Float64Array, active:ArrayLike<number>) {
+    need(airborne.length===source.length&&deposited.length===source.length
+      &&mass.length===source.length&&intensity.length===source.length,'沉积伴随形状错误');
+    for(let a=0;a<active.length;a++) {
+      const j=active[a];
       const remaining=Math.exp(-this.intensity[j]*this.duration);
       mass[j]=remaining*airborne[j]-Math.expm1(-this.intensity[j]*this.duration)*deposited[j];
       intensity[j]=source[j]*remaining*this.duration*(deposited[j]-airborne[j]);
     }
-    return {mass,intensity};
   }
 }

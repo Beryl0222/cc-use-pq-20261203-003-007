@@ -1,6 +1,6 @@
 /** 单步的入流、输运、相态转换及沉积账。 */
 import { total } from '../grid/mesh.js';
-import { Route } from '../grid/transport.js';
+import type { TransportMap } from '../grid/transport.js';
 import { Conversion, type Controls } from '../physics/phase.js';
 import { Settling } from '../physics/loss.js';
 import type { Forcing } from './input.js';
@@ -26,7 +26,7 @@ export class Advance {
     this.settling=new Settling(forcing.fallout,forcing.air.duration);
   }
 
-  run(input:Float64Array,route:Route,step:number):Evaluation {
+  run(input:Float64Array,route:TransportMap,step:number):Evaluation {
     const injected=input.slice();
     sumInPlace(injected,this.forcing.injection);
     const moved=route.project(injected);
@@ -39,7 +39,7 @@ export class Advance {
         discrepancy:before+inputMass-escape-deposited-remaining,phaseEscape:[...moved.escape]}};
   }
 
-  backward(details:Evaluation,route:Route,state:Float64Array,deposit:Float64Array,escape:Float64Array) {
+  backward(details:Evaluation,route:TransportMap,state:Float64Array,deposit:Float64Array,escape:Float64Array) {
     const settled=this.settling.backward(details.converted,{airborne:state,deposited:deposit});
     const mixed=this.conversion.backward(details.transported,settled.mass);
     return {state:route.pullback(mixed.state,escape),fallout:settled.intensity,

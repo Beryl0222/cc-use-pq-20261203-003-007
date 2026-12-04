@@ -51,16 +51,25 @@ export class Conversion {
   forward(input:Float64Array) {
     need(input.length===this.conditions.surface.length*PHASES,'转换输入形状不符');
     const output=new Float64Array(input.length);
-    for(let i=0;i<this.conditions.surface.length;i++) {
+    const active=Array.from({length:this.conditions.surface.length},(_,i)=>i);
+    this.forwardActive(input,output,active);
+    return output;
+  }
+
+  /** 只在给定格上做相态转换；其余格保持 output 原值（锥外不计算）。 */
+  forwardActive(input:Float64Array, output:Float64Array, active:ArrayLike<number>) {
+    need(input.length===this.conditions.surface.length*PHASES,'转换输入形状不符');
+    need(output.length===input.length,'转换输出形状不符');
+    for(let a=0;a<active.length;a++) {
+      const i=active[a];
       const {rainCold,snowWarm,iceWarm,glaze}=rates(this.conditions,this.controls,i);
       const k=PHASES*i;
       const liquid=input[k], snow=input[k+1], ice=input[k+2];
-      const a=liquid*rainCold.value,b=snow*snowWarm.value,c=ice*iceWarm.value;
-      output[k]=liquid-a+b+c;
-      output[k+1]=snow-b+a*(1-glaze.value);
-      output[k+2]=ice-c+a*glaze.value;
+      const x=liquid*rainCold.value,b=snow*snowWarm.value,c=ice*iceWarm.value;
+      output[k]=liquid-x+b+c;
+      output[k+1]=snow-b+x*(1-glaze.value);
+      output[k+2]=ice-c+x*glaze.value;
     }
-    return output;
   }
 
   backward(input:Float64Array, outputAdjoint:Float64Array) {
@@ -69,22 +78,32 @@ export class Conversion {
     const state=new Float64Array(input.length);
     const air:Atmosphere = {duration:0,surface:new Float64Array(input.length/3),
       aloft:new Float64Array(input.length/3),humidity:new Float64Array(input.length/3)};
-    for(let i=0;i<this.conditions.surface.length;i++) {
+    const active=Array.from({length:this.conditions.surface.length},(_,i)=>i);
+    this.backwardActive(input,outputAdjoint,state,air,active);
+    return {state,air};
+  }
+
+  /** 锥内伴随：只回算活动格，非活动格伴随保持传入初值（通常为零）。 */
+  backwardActive(input:Float64Array, outputAdjoint:Float64Array, state:Float64Array,
+    air:Atmosphere, active:ArrayLike<number>) {
+    need(outputAdjoint.length===input.length&&input.length===PHASES*this.conditions.surface.length,
+      '转换伴随形状不符');
+    for(let a=0;a<active.length;a++) {
+      const i=active[a];
       const {rainCold,snowWarm,iceWarm,glaze}=rates(this.conditions,this.controls,i);
       const k=PHASES*i;
       const g=outputAdjoint[k],h=outputAdjoint[k+1],j=outputAdjoint[k+2];
       const moved=(1-glaze.value)*h+glaze.value*j-g;
-      const a=input[k]*moved*rainCold.derivative;
+      const x=input[k]*moved*rainCold.derivative;
       const b=input[k+1]*(g-h)*snowWarm.derivative;
       const c=input[k+2]*(g-j)*iceWarm.derivative;
       const d=input[k]*rainCold.value*(j-h)*glaze.derivative;
       state[k]=g+rainCold.value*moved;
       state[k+1]=h+snowWarm.value*(g-h);
       state[k+2]=j+iceWarm.value*(g-j);
-      air.surface[i]=-a/1.2+c/1.1;
+      air.surface[i]=-x/1.2+c/1.1;
       air.aloft[i]=b/1.8+d/1.4;
-      air.humidity[i]=.6*a+.3*b;
+      air.humidity[i]=.6*x+.3*b;
     }
-    return {state,air};
   }
 }

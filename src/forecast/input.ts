@@ -1,11 +1,11 @@
 /** 预报运行和本地产物共有的外部输入。 */
-import { Mesh, flag, integer, list, number, object, text, vector, need } from '../grid/mesh.js';
-import { PHASES, type Motion } from '../grid/transport.js';
+import { Mesh, flag, integer, list, need, number, object, text, vector } from '../grid/mesh.js';
+import { PHASES, toPhaseMotion, type Motion, type PhaseMotion } from '../grid/transport.js';
 import { defaults, type Atmosphere, type Controls } from '../physics/phase.js';
 import { readStations, type Station } from '../sensors/footprint.js';
 
 export interface Forcing {
-  motion:Motion;
+  motion:PhaseMotion;
   air:Atmosphere;
   fallout:Float64Array;
   injection:Float64Array;
@@ -47,10 +47,27 @@ function parsingOptions(raw:unknown):Options {
   };
 }
 
+function parseMotion(raw:Record<string,unknown>,m:Mesh):PhaseMotion {
+  const fields=Object.keys(raw).filter(k=>k.startsWith('dx')||k.startsWith('dy'));
+  const perPhase=fields.some(k=>/^(dx|dy)Phase$/.test(k));
+  need(fields.every(k=>perPhase?/^(dx|dy)Phase$/.test(k):/^(dx|dy)$/.test(k)),
+    '位移只能给出共享的 dx/dy 或按相态的 dxPhase/dyPhase，不能混用');
+  if(perPhase) {
+    const dx=list(raw.dxPhase,'横向相态位移',PHASES,PHASES,(v)=>vector(v,'横向相态位移',m.size,-1e7,1e7));
+    const dy=list(raw.dyPhase,'纵向相态位移',PHASES,PHASES,(v)=>vector(v,'纵向相态位移',m.size,-1e7,1e7));
+    return {dx:[dx[0],dx[1],dx[2]],dy:[dy[0],dy[1],dy[2]]};
+  }
+  const motion:Motion={dx:vector(raw.dx,'横向位移',m.size,-1e7,1e7),
+    dy:vector(raw.dy,'纵向位移',m.size,-1e7,1e7)};
+  return toPhaseMotion(motion);
+}
+
 function forcing(raw:unknown,m:Mesh):Forcing {
-  const f=object(raw,['dx','dy','surface','aloft','humidity','duration','fallout','injection']);
+  const f=object(raw,['surface','aloft','humidity','duration','fallout','injection'],
+    ['dx','dy','dxPhase','dyPhase']);
+  need(Object.hasOwn(f,'dx')||Object.hasOwn(f,'dxPhase'),'缺少位移场');
   return {
-    motion:{dx:vector(f.dx,'横向位移',m.size,-1e7,1e7),dy:vector(f.dy,'纵向位移',m.size,-1e7,1e7)},
+    motion:parseMotion(f,m),
     air:{
       surface:vector(f.surface,'地面温度',m.size,-80,70),
       aloft:vector(f.aloft,'暖层温度',m.size,-80,70),
@@ -78,7 +95,8 @@ export function document(s:Scenario) {
   return {
     label:s.label,grid:s.mesh.document(),mass:[...s.initial],
     steps:s.steps.map(step=>({
-      dx:[...step.motion.dx],dy:[...step.motion.dy],surface:[...step.air.surface],
+      dxPhase:step.motion.dx.map(a=>[...a]),dyPhase:step.motion.dy.map(a=>[...a]),
+      surface:[...step.air.surface],
       aloft:[...step.air.aloft],humidity:[...step.air.humidity],duration:step.air.duration,
       fallout:[...step.fallout],injection:[...step.injection],
     })),

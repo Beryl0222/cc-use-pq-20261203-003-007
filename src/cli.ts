@@ -2,7 +2,7 @@
 import {resolve} from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Mesh, need, list, object, number, total, vector, rect, integer } from './grid/mesh.js';
-import { routing } from './grid/transport.js';
+import { phaseRouting, names } from './grid/transport.js';
 import { split,remesh } from './grid/remesh.js';
 import { layer,mergeLayers } from './grid/mosaic.js';
 import { controls,scenario } from './forecast/input.js';
@@ -17,6 +17,10 @@ import { compare,region } from './forecast/quality.js';
 import { direction,position,readSeed } from './forecast/sensitivity.js';
 import { synthetic } from './forecast/sample.js';
 import { risk } from './forecast/hazard.js';
+import { scopedForecast, STATUS_PRESENT, STATUS_ZERO, STATUS_UNCOMPUTED,
+  type ScopedResult, type ScopedFailure } from './forecast/scoped.js';
+import { readScopeRequest } from './grid/cone.js';
+import { roadDemo } from './forecast/roadDemo.js';
 import { ensemble,members,paired } from './sensors/uncertainty.js';
 import { byRegion,byValue,readBands,readGroups } from './sensors/verify.js';
 import { readRules } from './fit/calibrate.js';
@@ -41,10 +45,12 @@ const operators={
     const task=scenario(await parseFile(args[0]));
     const index=integer(Number(args[1]),'时间步',0,task.steps.length-1);
     const origin=integer(Number(args[2]),'来源格',0,task.mesh.size-1);
-    const route=routing(task.mesh,task.mesh,task.steps[index].motion,
+    const motion=task.steps[index].motion;
+    const map=phaseRouting(task.mesh,motion,
       Math.min(20_000_000,Math.floor(task.options.memory/12)));
-    const edges=route.entries(origin);
-    return {index,origin,edges,escape:route.exterior[origin],weight:total(edges.map(x=>x.weight))};
+    const edges=names.map((name,phase)=>({phase:name,...map.entries(phase,origin)}));
+    return {index,origin,edges,
+      escape:edges.map(e=>e.exterior),weight:edges.map(e=>total(e.inside.map(x=>x.weight)))};
   },
   async source(args:string[]) {
     count(args,2);
@@ -157,9 +163,100 @@ const operators={
     await writeFile(args[1],output);
     return {file:args[1],areaCells:mesh.size,total:total(found.mass)};
   },
+  async scope(args:string[]) {
+    count(args,2,3);
+    const task=scenario(await parseFile(args[0]));
+    const raw=await parseFile(args[1]);
+    const requestDoc=object(raw,['roads'],['boundary','gradient','seed','strategy']);
+    const request=readScopeRequest(requestDoc,task.steps.length);
+    const gradient=requestDoc.gradient===true;
+    const strategy=(requestDoc.strategy??'auto') as 'auto'|'rolling'|'checkpoint';
+    need(strategy==='auto'||strategy==='rolling'||strategy==='checkpoint','执行方式无效');
+    const seed=parseScopedSeed(requestDoc.seed??{},task);
+    const result=scopedForecast(task,request,seed,{gradient,strategy});
+    if(result.status==='limited') return summarizeFailure(result);
+    const out=args[2]??args[1]+'.scoped.json';
+    await writeFile(out,presentScoped(result,request));
+    return {file:out,...summarizeScoped(result)};
+  },
+  async roaddemo(args:string[]) {
+    count(args,0,1);
+    const flip=args[0]==='flip';
+    need(args.length===0||flip,'参数只能是 flip（冻粒折回）或留空（基准）');
+    const demo=roadDemo(12,3,5,flip);
+    const request={roads:[
+      {key:'道路A',start:0,end:5,region:demo.roadA},
+      {key:'道路B',start:0,end:5,region:demo.roadB}],boundary:true};
+    const result=scopedForecast(demo.scenario,request,{},{gradient:false});
+    if(result.status==='limited') return summarizeFailure(result);
+    return {mode:flip?'冻粒折回':'基准',...summarizeScoped(result),
+      roadCells:{A:[...result.cone.roadCells].filter((_,i)=>i<24).reduce((a,v)=>a+v,0),
+        B:[...result.cone.roadCells].slice(-24).reduce((a,v)=>a+v,0)}};
+  },
 };
 function count(args:string[],low:number,high=low) {
   need(args.length>=low&&args.length<=high,'参数数量不符，可用 help 查阅');
+}
+
+function parseScopedSeed(raw:unknown,task:ReturnType<typeof scenario>) {
+  const d=object(raw,[],['observations','deposited','boundary','ending']);
+  const seed:Parameters<typeof scopedForecast>[2]={};
+  if(d.observations!==undefined)
+    seed.observations=vector(d.observations,'站点目标权重',task.stations.length,-1e6,1e6);
+  if(d.deposited!==undefined)
+    seed.deposited=vector(d.deposited,'沉积目标权重',task.initial.length,-1e6,1e6);
+  if(d.ending!==undefined)
+    seed.ending=vector(d.ending,'末态目标权重',task.initial.length,-1e6,1e6);
+  if(d.boundary!==undefined)
+    seed.boundary=list(d.boundary,'边界目标权重',task.steps.length,task.steps.length,
+      (v)=>vector(v,'单步边界权重',3,-1e6,1e6));
+  return seed;
+}
+
+const statusName=['uncomputed','confirmed-zero','present'];
+function presentScoped(result:ScopedResult,request:ReturnType<typeof readScopeRequest>) {
+  return {
+    request:{boundary:request.boundary,roads:request.roads.map(r=>({key:r.key,
+      window:[r.start,r.end],region:[r.region.x0,r.region.y0,r.region.x1,r.region.y1]}))},
+    cone:{sourceCounts:result.cone.sourceCounts,landCounts:result.cone.landCounts,
+      idle:result.cone.idle,needInitial:result.cone.needInitial.reduce((a,v)=>a+v,0)},
+    deposited:[...result.deposited],airborne:[...result.airborne],
+    boundary:result.boundary,boundaryTotal:result.boundaryTotal,
+    steps:result.steps.map(s=>({step:s.step,active:s.active,
+      depositStatus:[...s.depositStatus].map(v=>statusName[v]),
+      airborneStatus:[...s.airborneStatus].map(v=>statusName[v]),
+      fullyExited:s.fullyExited,sourceCells:s.sourceCells,landCells:s.landCells,
+      routeEdges:s.routeEdges,boundary:s.boundary})),
+    readings:result.readings,budget:result.budget,
+    gradients:result.gradients?{
+      initial:[...result.gradients.initial],
+      injection:result.gradients.injection.map(v=>[...v]),
+      fallout:result.gradients.fallout.map(v=>[...v]),
+      surface:result.gradients.surface.map(v=>[...v]),
+      aloft:result.gradients.aloft.map(v=>[...v]),
+      humidity:result.gradients.humidity.map(v=>[...v])}:null,
+    undeliverable:result.undeliverable,
+  };
+}
+
+function summarizeScoped(result:ScopedResult) {
+  let zero=0,present=0,uncomputed=0;
+  for(const s of result.steps) for(const v of s.depositStatus) {
+    if(v===STATUS_ZERO)zero++;else if(v===STATUS_PRESENT)present++;else if(v===STATUS_UNCOMPUTED)uncomputed++;
+  }
+  return {status:'complete',
+    sourceCounts:result.cone.sourceCounts,landCounts:result.cone.landCounts,idle:result.cone.idle,
+    boundaryTotal:result.boundaryTotal.map(v=>+v.toFixed(6)),
+    cells:{confirmedZero:zero,present,uncomputed},
+    fullyExited:result.steps.map(s=>s.fullyExited.length),
+    routeEdges:result.steps.reduce((a,s)=>a+s.routeEdges,0),
+    budgetPeak:result.budget.peak,strategy:result.budget.strategy,interval:result.budget.interval,
+    executions:result.executions};
+}
+
+function summarizeFailure(result:ScopedFailure) {
+  return {status:'limited',required:result.required,limit:result.limit,
+    alternative:result.alternative??null,undeliverable:result.undeliverable};
 }
 
 export async function main(argv:string[]) {
@@ -185,6 +282,8 @@ export async function main(argv:string[]) {
         'ensemble INPUT REQUEST                  多个参数成员及成对比较',
         'assess INPUT REQUEST                    独立观测差异统计',
         'mosaic INPUT OUTPUT                     整合观测网格',
+        'scope INPUT REQUEST [OUTPUT]            按道路范围稀疏输运并三态交付',
+        'roaddemo [flip]                         两片不相交道路试算，flip 翻转冻粒方向',
       ].join('\n'));
       return 0;
     }
